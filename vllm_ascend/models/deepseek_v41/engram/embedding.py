@@ -434,6 +434,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         """
         if getattr(self, "_remote_reader", None) is not None:
             return
+        if self._offload_pool is not None and self.weight.is_meta:
+            return
         if getattr(self, "_shared_pool_client", None) is not None:
             pool_key = self._shared_pool_spec[2]
             assert pool_key is not None

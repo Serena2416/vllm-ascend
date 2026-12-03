@@ -46,6 +46,14 @@ _MEGA_MOE_SUPPORTED = None
 
 
 @config(config=ConfigDict(frozen=True, extra="forbid"))
+class ExternalEngramConfig:
+    """Attach this worker to a persistent MemFabric owner pool."""
+
+    owner_mode: Literal["external"]
+    store_url: str
+
+
+@config(config=ConfigDict(frozen=True, extra="forbid"))
 class EngramOffloadConfig:
     """A shared MemFabric pool spanning independent prefill/decode engines.
 
@@ -689,7 +697,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
-    shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    shared_engram: SharedEngramConfig | EngramOffloadConfig | ExternalEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -832,7 +840,9 @@ class AscendConfig:
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
-        offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
+        offload_config = (
+            shared_config if isinstance(shared_config, (EngramOffloadConfig, ExternalEngramConfig)) else None
+        )
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
@@ -855,8 +865,11 @@ class AscendConfig:
                 raise ValueError("shared_engram requires auto/safetensors loading with the lazy safetensors strategy")
             if vc.parallel_config.pipeline_parallel_size != 1:
                 raise ValueError("shared_engram worker pools currently require pipeline_parallel_size=1")
+        if isinstance(shared_config, ExternalEngramConfig) and vc.load_config.load_format == "dummy":
+            raise ValueError("External Engram requires checkpoint weights")
+        if isinstance(shared_config, EngramOffloadConfig):
             workers = vc.parallel_config.world_size * vc.parallel_config.data_parallel_size
-            if workers > offload_config.world_size:
+            if workers > shared_config.world_size:
                 raise ValueError("shared_engram engine worker count exceeds the pool world size")
         if (
             engram_config is not None

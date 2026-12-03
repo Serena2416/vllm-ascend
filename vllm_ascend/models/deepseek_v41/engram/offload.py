@@ -273,3 +273,63 @@ class EngramOffloadPool:
         self.buffers.clear()
         self.mapped_bases.clear()
         atexit.unregister(self.close)
+
+
+class ExternalEngramPool:
+    """One MemFabric reader session for all Engram layers in this worker."""
+
+    def __init__(self, store_url, layer_ids, rows, dim, device):
+        from memfabric_hybrid.engram_pool import open_engram_pool
+
+        self.session = open_engram_pool({"owner_mode": "external", "store_url": store_url}, device=device)
+        tables = self.session.__enter__()
+        self.layers = []
+        try:
+            for layer_id, size in zip(layer_ids, rows, strict=True):
+                key = f"layers.{layer_id}.engram.embed"
+                weight, scale = tables[key + ".weight"], tables[key + ".scale"]
+                if (weight.rows, weight.width, scale.rows, scale.width) != (size, dim, size, dim // _SCALE_GROUP):
+                    raise ValueError(f"External Engram layout mismatch for {key}")
+                if weight.dtype not in ("I8", "F8_E4M3") or scale.dtype not in ("F32", "F8_E8M0"):
+                    raise ValueError(f"Unsupported external Engram types for {key}: {weight.dtype}, {scale.dtype}")
+                self.layers.append((weight, scale))
+        except BaseException:
+            self.close()
+            raise
+
+    def owner_range(self, slot):
+        return 0, 0
+
+    def weights(self, slot):
+        weight, scale = self.layers[slot]
+        codes = torch.int8 if weight.dtype == "I8" else torch.float8_e4m3fn
+        scales = torch.float32 if scale.dtype == "F32" else torch.uint8
+        return (
+            torch.empty((0, weight.width), dtype=codes, device="meta"),
+            torch.empty((0, scale.width), dtype=scales, device="meta"),
+        )
+
+    def lookup(self, slot, indices, out, head_start, local_heads, vocab_start, vocab_end):
+        weight, scale = self.layers[slot]
+        selected = indices[:, head_start : head_start + local_heads]
+        valid = (selected >= vocab_start) & (selected < vocab_end)
+        ids = torch.where(valid, selected, 0).reshape(-1).long().contiguous()
+        count = torch.full((1,), ids.numel(), device=ids.device, dtype=torch.int32)
+        codes = torch.empty((ids.numel(), weight.width), device=ids.device, dtype=torch.uint8)
+        scales = torch.empty(
+            (ids.numel(), scale.width), device=ids.device, dtype=torch.float32 if scale.dtype == "F32" else torch.uint8
+        )
+        weight.entry_gather(codes, ids, count)
+        scale.entry_gather(scales, ids, count)
+        values = codes.view(torch.int8 if weight.dtype == "I8" else torch.float8_e4m3fn).float()
+        if scales.dtype == torch.uint8:
+            scales = torch.where(
+                scales == 255, float("nan"), torch.ldexp(torch.ones_like(scales).float(), scales.int() - 127)
+            )
+        result = (values.unflatten(-1, (-1, _SCALE_GROUP)) * scales.unsqueeze(-1)).reshape(*valid.shape, weight.width)
+        out[:, :local_heads].copy_(torch.where(valid.unsqueeze(-1), result, 0))
+
+    def close(self):
+        if self.session is not None:
+            self.session.__exit__(None, None, None)
+            self.session = None

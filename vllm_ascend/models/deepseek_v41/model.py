@@ -64,7 +64,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
-from vllm_ascend.ascend_config import EngramOffloadConfig, SharedEngramConfig, get_ascend_config
+from vllm_ascend.ascend_config import EngramOffloadConfig, ExternalEngramConfig, SharedEngramConfig, get_ascend_config
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
@@ -129,7 +129,7 @@ from .engram.local_shared_vmm import (
     LocalSharedVmmBuffer,
     retain_failed_initialization,
 )
-from .engram.offload import EngramOffloadPool
+from .engram.offload import EngramOffloadPool, ExternalEngramPool
 from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
@@ -1269,6 +1269,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         self.engram_offload_pool = None
         shared_config = get_ascend_config().shared_engram
+        external_config = shared_config if isinstance(shared_config, ExternalEngramConfig) else None
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
         remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
@@ -1330,6 +1331,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     elif native_mxfp8 and vllm_config.quant_config is not None:
                         storage_dtype = torch.float8_e4m3fn
                     storage_dtypes[layer_id] = storage_dtype
+                if external_config is not None:
+                    from .engram.common import warmup_shared_engram_aicpu
+
+                    warmup_shared_engram_aicpu()
+                    self.engram_offload_pool = ExternalEngramPool(
+                        external_config.store_url,
+                        config.engram_layer_ids,
+                        config.engram_num_embeddings,
+                        config.engram_head_dim,
+                        torch.npu.current_device(),
+                    )
+                    self.engram_dp_shared_memory = True
                 if offload_config is not None:
                     if len(set(storage_dtypes.values())) != 1:
                         raise ValueError("Engram offload requires a uniform storage dtype across tables")
@@ -2114,9 +2127,11 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.config = config
         self.quant_config = quant_config
         shared_config = get_ascend_config().shared_engram
-        self.filter_unused_checkpoint_weights = isinstance(
-            shared_config, SharedEngramConfig
-        ) and shared_config.backend in ("a2", "a5")
+        self.filter_unused_checkpoint_weights = (
+            isinstance(shared_config, SharedEngramConfig)
+            and shared_config.backend in ("a2", "a5")
+            or isinstance(shared_config, ExternalEngramConfig)
+        )
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
