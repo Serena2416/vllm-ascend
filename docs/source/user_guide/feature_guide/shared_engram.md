@@ -229,16 +229,32 @@ Set `PYTHONPATH` in the owner and worker environments to include
 supplied the installed MemFabric wheel. The worker imports the same checkpoint
 layout and pool configuration as the owner.
 
-For TP=8 on one host, two owners use pool ranks 8 and 9. Start each owner
-with `python -m shared_engram_aicpu_owner --backend a3 --world-size 10`,
-its own `--rank` and `--device`, and the same `--endpoint`, `--model` and
-immutable `--revision`. Workers use their distributed ranks 0 through 7.
-The A3 reader supports INT8 weights with FP32 or E8M0 block scales.
+For a single-host TP=2 eager run, use a DeepSeek V4.1 Engram checkpoint
+that fits on two NPUs after offload. Its config must contain
+`engram_layer_ids` and its index must contain each layer's
+`engram.embed.weight` and `engram.embed.scale`. The A3 reader supports INT8
+weights with FP32 or E8M0 block scales.
 
-Pass the same model and revision to `vllm serve`. Add the following options,
-substituting the ConfigStore address shared by both owners:
+Set `MODEL` to the same checkpoint directory in each shell, and use the
+same visible devices (0 and 1). Start one command per terminal:
 
 ```bash
---tensor-parallel-size 8 --enforce-eager --engram-config '{"cpu_offload":true}' \
---additional-config '{"shared_engram":{"backend":"a3","endpoint":"HOST:29500","pool_world_size":10}}'
+python -m shared_engram_aicpu_owner --backend a3 --model "$MODEL" --endpoint 127.0.0.1:18500 --world-size 4 --rank 2 --device 0
 ```
+
+```bash
+python -m shared_engram_aicpu_owner --backend a3 --model "$MODEL" --endpoint 127.0.0.1:18500 --world-size 4 --rank 3 --device 1
+```
+
+Start the service while the owners are waiting. The two inference workers
+join the same pool with ranks 0 and 1.
+
+```bash
+vllm serve "$MODEL" --tensor-parallel-size 2 --enforce-eager --engram-config '{"cpu_offload":true}' \
+  --additional-config '{"shared_engram":{"backend":"a3","endpoint":"127.0.0.1:18500","pool_world_size":4}}'
+```
+
+Both owners should report `owners=[2, 3]`. For correctness qualification,
+compare gathered rows from both shards and model logits on the same inputs
+against the local Engram path. The owner waits for workers at `reads_done`;
+set its `--timeout-seconds` to cover the run.

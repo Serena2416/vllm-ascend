@@ -1348,7 +1348,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if offload_pool and self.has_engram:
             remote_reader = OffloadReader(
                 self.engram_weight_root,
-                vllm_config.model_config.revision,
                 shared_config.endpoints[0],
                 shared_config.pool_world_size,
                 torch.distributed.get_rank(),

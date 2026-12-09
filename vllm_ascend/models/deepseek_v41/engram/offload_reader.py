@@ -5,13 +5,13 @@ import torch
 class OffloadReader:
     """A read-only member of the MemFabric independent-owner pool."""
 
-    def __init__(self, model, revision, endpoint, world_size, rank, capacity):
+    def __init__(self, model, endpoint, world_size, rank, capacity):
         from memfabric_hybrid import offload
         from shared_engram_aicpu_owner import make_config, require_ok, synchronized_phase
         from shared_engram_layout import load_layout
 
         self.device = torch.device("npu", torch.npu.current_device())
-        layout = load_layout(model, revision)
+        layout = load_layout(model)
         self.layers = {layer.layer: layer for layer in layout.layers}
         config = make_config("a3", self.device.index, world_size, f"tcp://{endpoint}")
         config.rank_id = rank

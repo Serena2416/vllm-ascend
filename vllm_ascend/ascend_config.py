@@ -834,6 +834,10 @@ class AscendConfig:
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
         if self.shared_engram is not None and self.shared_engram.backend == "a3":
+            if self.shared_engram.pool_world_size is not None and not getattr(
+                vc.model_config.hf_text_config, "engram_layer_ids", None
+            ):
+                raise ValueError("A3 independent Engram owners require a checkpoint with engram_layer_ids")
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")
             if vc.load_config.load_format == "dummy" or vc.model_config.enable_sleep_mode:
