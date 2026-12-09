@@ -458,6 +458,7 @@ class SharedEngramConfig:
     model_config = ConfigDict(extra="forbid")
     backend: Literal["a2", "a3", "a5"]
     endpoints: list[str]
+    pool_world_size: int | None = Field(default=None, ge=2)
     capacity: int = 65536
     library_path: str | None = None
     listen_port: int | None = None
@@ -488,6 +489,8 @@ class SharedEngramConfig:
 
     @model_validator(mode="after")
     def _validate(self):
+        if self.pool_world_size is not None and (self.backend != "a3" or len(self.endpoints) != 1):
+            raise ValueError("An A3 Offload pool requires one ConfigStore endpoint")
         if not self.endpoints:
             raise ValueError("shared Engram endpoints must not be empty")
         if len(set(self.endpoints)) != len(self.endpoints):

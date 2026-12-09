@@ -140,6 +140,7 @@ from .engram.local_shared_vmm import (
     retain_failed_initialization,
 )
 from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
+from .engram.offload_reader import OffloadReader
 from .engram.shared_pool import rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
@@ -1310,7 +1311,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         shared_config = get_ascend_config().shared_engram
         remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
-        remote_reader: RemoteReader | ShardedRemoteReader | None = None
+        remote_reader: RemoteReader | ShardedRemoteReader | OffloadReader | None = None
         if remote_engram is not None and self.has_engram:
             if self.engram_layout is None or not cpu_offload or not self.engram_dp_shared_memory:
                 raise ValueError("shared_engram requires Engram cpu_offload and local DP sharing enabled")
@@ -1343,9 +1344,23 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 if remote_reader.shard != {"index": 0, "count": 1}:
                     remote_reader.close()
                     raise ValueError("single-owner Engram endpoint points to a sharded owner")
+        offload_pool = shared_config is not None and shared_config.pool_world_size is not None
+        if offload_pool and self.has_engram:
+            remote_reader = OffloadReader(
+                self.engram_weight_root,
+                vllm_config.model_config.revision,
+                shared_config.endpoints[0],
+                shared_config.pool_world_size,
+                torch.distributed.get_rank(),
+                vllm_config.scheduler_config.max_num_batched_tokens * max(
+                    sum(len(order) for order in layer) for layer in self.engram_layout.primes
+                ),
+            )
         self._engram_remote_reader = remote_reader
         shared_pool_endpoint = (
-            shared_config.endpoints if shared_config is not None and shared_config.backend == "a3" else None
+            shared_config.endpoints
+            if shared_config is not None and shared_config.backend == "a3" and not offload_pool
+            else None
         )
         shared_pool_identity = None
         if shared_pool_endpoint:
@@ -1635,7 +1650,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             cpu_hashes = None
             batch_values = None
             reader = getattr(self, "_engram_remote_reader", None)
-            if reader is not None:
+            if reader is not None and not isinstance(reader, OffloadReader):
                 layout = (tables[0].head_start, tables[0].part_n_hash_cols)
                 if any(
                     getattr(table, "_remote_reader", None) is not reader
@@ -2165,7 +2180,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.config = config
         self.quant_config = quant_config
         shared_config = get_ascend_config().shared_engram
-        self.filter_unused_checkpoint_weights = shared_config is not None and shared_config.backend in ("a2", "a5")
+        self.filter_unused_checkpoint_weights = shared_config is not None and (
+            shared_config.backend in ("a2", "a5") or shared_config.pool_world_size is not None
+        )
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.

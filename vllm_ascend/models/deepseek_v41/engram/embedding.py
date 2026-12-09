@@ -53,6 +53,7 @@ from .parallel import (
     get_engram_dp_group,
     get_engram_dp_size,
 )
+from .offload_reader import OffloadReader
 from .shared_pool import rollback_shared_engram
 
 if TYPE_CHECKING:
@@ -130,7 +131,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if remote_reader is not None and shared_pool_endpoint:
             raise ValueError("Remote reader and shared pool are mutually exclusive")
         if remote_reader is not None and (
-            not cpu_offload or not dp_shared_memory or storage_dtype not in (torch.int8, torch.float8_e4m3fn)
+            not cpu_offload or (not dp_shared_memory and not isinstance(remote_reader, OffloadReader))
+            or storage_dtype not in (torch.int8, torch.float8_e4m3fn)
         ):
             raise ValueError("Remote Engram requires INT8 or FP8 cpu_offload with dp_shared_memory")
         self._shared_pool_spec = (shared_pool_endpoint, shared_pool_identity, shared_pool_key)

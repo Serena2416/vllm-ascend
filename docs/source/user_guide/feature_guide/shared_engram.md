@@ -221,3 +221,24 @@ generation. These static shards do not provide failover.
 
 For a single owner, pass a one-element `endpoints` list. The legacy
 `endpoint` string form is still accepted.
+
+## A3 independent MemFabric Offload owners for DeepSeek Engram
+
+Set `PYTHONPATH` in the owner and worker environments to include
+`memfabric_hybrid/examples/kv_offload/aicpu_offload` from the checkout that
+supplied the installed MemFabric wheel. The worker imports the same checkpoint
+layout and pool configuration as the owner.
+
+For TP=8 on one host, two owners use pool ranks 8 and 9. Start each owner
+with `python -m shared_engram_aicpu_owner --backend a3 --world-size 10`,
+its own `--rank` and `--device`, and the same `--endpoint`, `--model` and
+immutable `--revision`. Workers use their distributed ranks 0 through 7.
+The A3 reader supports INT8 weights with FP32 block scales.
+
+Pass the same model and revision to `vllm serve`. Add the following options,
+substituting the ConfigStore address shared by both owners:
+
+```bash
+--tensor-parallel-size 8 --enforce-eager --engram-config '{"cpu_offload":true}' \
+--additional-config '{"shared_engram":{"backend":"a3","endpoint":"HOST:29500","pool_world_size":10}}'
+```
