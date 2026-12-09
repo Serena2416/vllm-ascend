@@ -233,7 +233,7 @@ For TP=8 on one host, two owners use pool ranks 8 and 9. Start each owner
 with `python -m shared_engram_aicpu_owner --backend a3 --world-size 10`,
 its own `--rank` and `--device`, and the same `--endpoint`, `--model` and
 immutable `--revision`. Workers use their distributed ranks 0 through 7.
-The A3 reader supports INT8 weights with FP32 block scales.
+The A3 reader supports INT8 weights with FP32 or E8M0 block scales.
 
 Pass the same model and revision to `vllm serve`. Add the following options,
 substituting the ConfigStore address shared by both owners:

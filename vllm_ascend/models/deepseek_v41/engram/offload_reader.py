@@ -25,8 +25,9 @@ class OffloadReader:
             require_ok(self.pool.initialize(config), "initialize")
             with synchronized_phase(self.pool, "table_ready"):
                 for layer in layout.layers:
-                    if (layer.weight.dtype, layer.scale.dtype) != ("I8", "F32"):
-                        raise ValueError(f"A3 Offload requires INT8/FP32 storage for layer {layer.layer}")
+                    if layer.weight.dtype != "I8" or layer.scale.dtype not in ("F32", "F8_E8M0"):
+                        raise ValueError(f"Unsupported A3 Offload storage for layer {layer.layer}: "
+                                         f"{layer.weight.dtype}/{layer.scale.dtype}")
                 self.owners = torch.tensor(owners, dtype=torch.int64, device=self.device)
                 self.buffer = torch.empty((capacity, self.grid.entry_bytes), dtype=torch.uint8, device=self.device)
                 require_ok(self.pool.register_memory(self.buffer.data_ptr(), self.buffer.numel()), "register_memory")
@@ -50,7 +51,14 @@ class OffloadReader:
             packed = self.buffer[: batch.numel()]
             codes = packed[:, : layer.weight.row_bytes].contiguous().view(torch.int8)
             scales = packed[:, layer.weight.row_bytes : layer.weight.row_bytes + layer.scale.row_bytes]
-            scales = scales.contiguous().view(torch.float32)
+            if layer.scale.dtype == "F8_E8M0":
+                scales = torch.where(
+                    scales == 255,
+                    float("nan"),
+                    torch.ldexp(torch.ones_like(scales, dtype=torch.float32), scales.int() - 127),
+                )
+            else:
+                scales = scales.contiguous().view(torch.float32)
             values = (codes.float().reshape(*scales.shape, table.block_size) * scales.unsqueeze(-1)).flatten(1)
             out.view(-1, table.dim)[start : start + batch.numel()].copy_(
                 torch.where(valid[start : start + batch.numel(), None], values, 0)
