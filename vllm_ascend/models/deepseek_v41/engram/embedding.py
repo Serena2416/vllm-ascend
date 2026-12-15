@@ -182,7 +182,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError(
                 "Ascend Engram requires all DP replicas to share the same node and shared-memory namespace"
             )
-        if offload_pool is not None:
+        if offload_pool is not None or (remote_reader is not None and (group is None or group.world_size <= 1)):
             self.dp_size = 1
         elif dp_shared_memory:
             if group is None or group.world_size <= 1:

@@ -80,6 +80,47 @@ pointer table. Runtime lookup is still a direct load plus dequantization into
 selected BF16 HBM rows, with no BM copy/staging call or per-request GVA query.
 Different TP layouts can share the same physical backing. Although the backing is shared, request scheduling, token IDs, and KV state remain independent. Note that dummy loading and sleep mode are not supported.
 
+## Attach to an external MemFabric standalone Engram owner
+
+For the MemFabric Hybrid `owner_offload` implementation, use its
+`standalone_engram` entry point and set `standalone_pool.transport` to
+`memfabric`. Omitting this field selects the existing vLLM-Ascend owner
+protocol. The two control endpoints are not interchangeable.
+
+On a single A5 node, install MemFabric Hybrid and its kernels in both
+environments. From the MemFabric Hybrid repository, start the owner on
+physical NPU 7 in a separate terminal:
+
+```bash
+export MODEL=/models/immutable-checkpoint
+ASCEND_RT_VISIBLE_DEVICES=7 python -m examples.kv_offload.aicpu_offload.standalone_engram \
+  --model "$MODEL" --device 0 --endpoint 127.0.0.1:38870 \
+  --store-url tcp://127.0.0.1:38871 --max-readers 8
+```
+
+Wait for `POOL_READY`. In the inference terminal, use the same immutable
+checkpoint and a separate set of NPUs. For example, for a DP4/TP1 server on
+NPUs 0 through 3, set `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3` and merge the
+following options into the model's launch command:
+
+```bash
+--shutdown-timeout 120 \
+--additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"transport":"memfabric","endpoints":["127.0.0.1:38870"]}}}'
+```
+
+Each worker connects to the control endpoint and checks the device family,
+shard order and checkpoint metadata. The owner keeps the packed tables in
+host DRAM. Workers fetch selected rows into a reusable device buffer and
+dequantize them to BF16. A5 uses BM DEVICE_URMA, A2 uses BM DEVICE_RDMA,
+and A3 uses mapped Offload entry gather. HIXL settings do not apply.
+The single-node example uses loopback and needs a shared IPC namespace.
+Reserve a reader slot per concurrent BM worker.
+
+To check reuse, record the owner PID, send a completion request, stop the
+inference server and start it again with the same endpoint. Check that the
+new workers log `Attached MemFabric Engram reader`, generation succeeds and
+the owner PID has not changed. Stop the owner last.
+
 ## Shutdown, recovery, and fallback
 
 Stop request admission and shut down consumers before stopping the owner.

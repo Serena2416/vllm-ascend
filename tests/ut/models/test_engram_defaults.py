@@ -129,6 +129,23 @@ def test_unified_engram_input_reuses_existing_configs(monkeypatch, device, mode,
     assert vc.additional_config == resolved
 
 
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+def test_memfabric_standalone_pool(monkeypatch, device):
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_device_type", lambda: device)
+    pool = {"transport": "memfabric", "endpoints": ["owner:29500"], "capacity": 8192}
+    vc = SimpleNamespace(
+        additional_config={"engram_config": {"cpu_offload": True, "standalone_pool": pool}},
+        engram_config=None,
+    )
+    normalize_engram_config(vc)
+    parsed = SharedEngramConfig(**vc.additional_config["shared_engram"])
+    assert parsed.backend == device.name.lower()
+    assert parsed.transport == "memfabric" and parsed.capacity == 8192
+    assert SharedEngramConfig(backend=parsed.backend, endpoints=parsed.endpoints).transport is None
+    with pytest.raises(ValueError, match="HIXL"):
+        SharedEngramConfig(**(asdict(parsed) | {"listen_port": 1234}))
+
+
 @pytest.mark.parametrize("cpu_offload", [False, True])
 def test_unified_engram_is_resolved_before_upstream_defaults(cpu_offload):
     from vllm.config import VllmConfig

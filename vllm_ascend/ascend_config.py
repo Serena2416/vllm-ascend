@@ -548,6 +548,7 @@ class SharedEngramConfig:
     model_config = ConfigDict(extra="forbid")
     backend: Literal["a2", "a3", "a5"]
     endpoints: list[str]
+    transport: Literal["memfabric"] | None = None
     capacity: int = 65536
     library_path: str | None = None
     listen_port: int | None = None
@@ -567,7 +568,7 @@ class SharedEngramConfig:
                 if not isinstance(endpoint, str):
                     raise ValueError("legacy shared Engram endpoint must be a single host:port string")
                 options["endpoints"] = [endpoint]
-            if options.get("backend") == "a3":
+            if options.get("backend") == "a3" and options.get("transport") != "memfabric":
                 # Serialized dataclasses include the other backend's default fields.
                 defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
                 if any(name in options and options[name] != default for name, default in defaults.items()):
@@ -579,6 +580,10 @@ class SharedEngramConfig:
 
     @model_validator(mode="after")
     def _validate(self):
+        if self.transport == "memfabric" and any(
+            value is not None for value in (self.library_path, self.listen_port, self.local_comm_res)
+        ):
+            raise ValueError("MemFabric standalone_pool does not accept HIXL options")
         if not self.endpoints:
             raise ValueError("shared Engram endpoints must not be empty")
         if len(set(self.endpoints)) != len(self.endpoints):
@@ -970,7 +975,9 @@ class AscendConfig:
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
-        if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):
+        if isinstance(shared_config, SharedEngramConfig) and (
+            shared_config.backend in ("a2", "a5") or shared_config.transport == "memfabric"
+        ):
             if getattr(vc, "shutdown_timeout", 0) <= 0:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")

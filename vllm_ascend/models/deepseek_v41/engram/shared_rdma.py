@@ -109,7 +109,7 @@ def _configure_socket(wire, timeout=120):
     wire.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
-def checkpoint_metadata(model):
+def checkpoint_metadata(model, *, memfabric=False):
     """Identify the immutable checkpoint and sample raw rows before allocation."""
     root = Path(model)
     digest = hashlib.sha256()
@@ -123,8 +123,10 @@ def checkpoint_metadata(model):
     )
     if index_path is None:
         raise ValueError("remote Engram requires a checkpoint index")
-    for filename in ("config.json", index_path.name):
-        digest.update(filename.encode())
+    files = (index_path.name, "config.json") if memfabric else ("config.json", index_path.name)
+    for filename in files:
+        if not memfabric:
+            digest.update(filename.encode())
         digest.update((root / filename).read_bytes())
     config = json.loads((root / "config.json").read_text())
     config = config.get("text_config", config)
@@ -150,6 +152,9 @@ def checkpoint_metadata(model):
                     if dtype not in ("F8_E8M0", "F32"):
                         raise ValueError("remote Engram requires E8M0 or FP32 scales")
                     scale_dtype = dtype
+                if memfabric:
+                    digest.update(json.dumps([key, tensor.get_shape(), dtype]).encode())
+                    continue
                 for row in (0, 1, rows // 2, rows - 1):
                     # Model construction sets a default NPU device; safetensors
                     # slicing must stay on CPU before selecting these few rows.

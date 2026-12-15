@@ -4,6 +4,7 @@
 import argparse
 import ast
 import ctypes
+import hashlib
 import importlib.util
 import json
 import os
@@ -503,6 +504,11 @@ def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path):
     monkeypatch.setattr(sys.modules["vllm_ascend"], "ops", sys.modules["vllm_ascend.ops"], raising=False)
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.models.deepseek_v41.engram.shared_rdma", SimpleNamespace(SharedOwner=Owner)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.deepseek_v41.engram.shared_pool",
+        SimpleNamespace(has_ple_checkpoint=lambda model: False),
     )
     monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=lambda device: None), raising=False)
     monkeypatch.setattr(torch, "set_num_threads", lambda count: None)
@@ -1006,9 +1012,47 @@ def test_fp8_checkpoint_preserves_code_dtype_and_index(rdma, tmp_path, index_nam
     metadata = rdma.checkpoint_metadata(tmp_path)
     assert metadata["index_file"] == index_name
     assert metadata["tables"]["1"]["code_dtype"] == "F8_E4M3"
+    digest = hashlib.sha256((tmp_path / index_name).read_bytes() + (tmp_path / "config.json").read_bytes())
+    digest.update(json.dumps([weight_key, [4, 256], "F8_E4M3"]).encode())
+    digest.update(json.dumps([scale_key, [4, 8], "F32"]).encode())
+    assert rdma.checkpoint_metadata(tmp_path, memfabric=True)["identity"] == digest.hexdigest()
     # Equal raw bytes reinterpreted as INT8 must not attach as the same table.
     save_file({weight_key: codes.view(torch.int8), scale_key: torch.ones(4, 8)}, tmp_path / "weights.safetensors")
     assert metadata != rdma.checkpoint_metadata(tmp_path)
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_memfabric_shard_offsets_and_mask(rdma, monkeypatch, mapped):
+    MemfabricReader = importlib.import_module(f"{rdma.__package__}.memfabric_reader").MemfabricReader
+
+    reader = MemfabricReader.__new__(MemfabricReader)
+    reader.device = torch.device("cpu")
+    reader.capacity, reader.width, reader.rows_per_slot = 4, 264, 9
+    reader.tables = {"2": dict(base=6, shard_rows=3, rows=5, row_bytes=264, code_dtype="I8", scale_dtype="F8_E8M0")}
+    reader.buffer = torch.empty(reader.width * reader.capacity, dtype=torch.uint8)
+    reader.last_use, reader.mapped = None, mapped
+    reader.bases = np.array([10000, 20000], dtype=np.uint64)
+    reader.copy_type = "G2L"
+    transfers = []
+    reader.pool = SimpleNamespace(
+        entry_gather=lambda buf, ids, length, device: transfers.append(ids.tolist()) or 0,
+        copy_data_batch=lambda src, dest, sizes, count, direction: transfers.append(src) or 0,
+    )
+    event = SimpleNamespace(record=lambda stream: None)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=lambda: event, current_stream=lambda: None), raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.triton.engram_lookup",
+        SimpleNamespace(dequantize_packed_engram=lambda packed, out, *args: out.fill_(1)),
+    )
+    table = SimpleNamespace(checkpoint_layer_id=2, head_start=1, part_n_hash_cols=4, vocab_start_idx=1, vocab_end_idx=5)
+    indices = torch.tensor([[99, 0, 2, 3, 4]])
+    out = torch.empty(1, 4, 256)
+    reader.lookup(table, indices, out)
+    assert transfers == [[6, 8, 15, 16] if mapped else [11584, 12112, 21584, 21848]]
+    assert not out[:, 0].any() and out[:, 1:].all()
+    with pytest.raises(ValueError, match="capacity=4"):
+        reader.lookup(table, indices.expand(2, -1), out)
 
 
 def test_sharded_reader_rejects_closed_or_failed_before_empty_lookup(rdma):
